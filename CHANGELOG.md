@@ -334,6 +334,101 @@ Changes that affect people who run or extend the server. Dates are release dates
 - **Google Sheets are read tab by tab.** Only the first tab was read and indexed.
 - **Google Docs with pictures are read in full.** The Markdown export carries pictures as base64, which used up
   `maxChars` and cut the text short. Picture data is now removed.
+- **Stopping the server or the tunnel no longer stops another program.** The tunnel remembered cloudflared by its
+  process id only. After a restart that id can belong to another program of the same user: the console showed the
+  old address as working, started no cloudflared, and stopping the server sent that program SIGTERM. The process
+  must now be cloudflared and have started when the one this server started did (on Linux by the boot and the
+  kernel's count of its start, which a clock change does not move); another program is forgotten and never
+  signalled. A cloudflared that cannot be checked at that moment (ps failed on a busy machine) is not forgotten: it
+  is shown as still running, never signalled, and no second one is started beside it. At start it is checked
+  again a few times over half a minute, so a tunnel that was on comes back once its old process is known to be gone.
+- **A save that cannot finish no longer cuts `mcp.config.json` or `.env` short.** With a full disk the console's
+  folder save left half a config, and the next start failed on it ("JSON at position 4096"); a `.env` cut short
+  lost the keys after the cut. Both files are now written beside themselves, flushed, and swapped in whole. They
+  keep their permissions, and a config that is a link stays a link, also when the file it names does not exist
+  yet, and keeps its owner and group (a `.env` saved by `sudo … setup` stays readable to its owner). A file that
+  cannot be swapped is written in place, as before: in a folder that may not be written, mounted on its own into a
+  container, on another device, with a second name (a hard link), or of an owner the new file cannot be given.
+- **A data folder inside a watched folder no longer makes the scans run without end.** With `setup folder .`, or
+  a settings folder inside a notes vault, every pass made and removed its lock file there, and that change started
+  the next pass three seconds later. What the server writes in its own data folder is no longer a change.
+- **`KNOWLEDGE_SCAN_INTERVAL_MIN` and `DRIVE_SYNC_INTERVAL_MIN` below one minute, or not a number, no longer
+  run the job without pause.** "0.5" was read as 0 (a scan or a Drive sync, using API quota, again and again);
+  "abc" the same; "40000" or more (longer than a timer waits) ran them after 1 ms. Fractions above one minute are
+  kept now; values that are too short or not a number are said in the log and the default is used, and values
+  that are too long are said and read as 35791 minutes, about 25 days.
+- **One subfolder that cannot be read no longer stops the whole folder from being indexed.** A private subfolder,
+  or a file removed while the folder was being listed, made the folder count as unreadable: none of its new files
+  were indexed. Such a subfolder or file is now skipped and said in the log, and what was indexed from it is kept.
+- **A scan lock left by a crash no longer stops scans for up to 12 hours.** When its process id belonged to another
+  process (even pid 1), the folder scan, the Drive sync and the vector fill were skipped. A holder now touches its
+  lock while it works, and a lock whose process started after the last touch is taken over at once. A holder that
+  runs and started before keeps its lock, however long ago the last touch (the machine slept), until it has had it
+  for 12 hours as before; only where the start of a process cannot be known (Windows, or ps failed) does a lock
+  nobody touched for five minutes count as left behind. A lock whose text is not a process id (NUL bytes after a
+  power cut) is taken over after ten seconds. Processes that find the same lock left behind take turns, so only
+  one takes it over; a lock is made whole, so one being made is not taken for one left behind; and ages are read
+  by the clock of the data folder, so a share whose clock is behind does not make a new lock look old.
+- **A scan the OCR cannot read is no longer read again after every pass.** One page the model could not read
+  failed the file, and with *Read new scans after each folder scan* on, every pass read up to 200 of its pages
+  again. A run that starts by itself now leaves a file alone after three failures of its own, until the file or
+  the OCR changes; a run started from the console still tries it. A refusal of the model counts against the file;
+  a timeout or a server error counts only when the model reads other pages, or its test page, at the time; an OCR
+  that is not running counts against nothing and stops the run at once, and a file that makes the OCR drop the
+  connection counts like a server error. A file that failed is read last in the next run, and refusals do not stop
+  a run, so that the files behind them are not held up. A page is asked for with a bound on its length, so a model
+  cannot write on until the five minutes are up; a page cut off at the bound, an answer without text and an answer
+  that breaks off are not taken as read; an endpoint that refuses the bound is asked again without it. Stop also
+  stops a run while it checks the OCR with its test page.
+- **A ChatGPT sign-in that cannot be saved no longer stops the server.** When the data folder could not be written
+  (a full disk, a read-only volume) as the browser came back, the error was not caught and the process exited. The
+  tab now says the sign-in could not be finished.
+- **Open SSE streams no longer count as failed sign-ins.** The limit on failed keys from one address counted every
+  request until its response ended, and a connector's stream stays open for hours: the twentieth client behind one
+  address was refused with "too many failed auth attempts". A request stops counting as soon as its key is found
+  good; a run of bad keys is stopped as before.
+- **Searching after a document changes no longer grows memory.** Every write to the built-in index threw away
+  the vectors held in memory, and the next search read them all into a new array. On macOS the freed arrays were
+  not reused, so each "add a document, then search" added the size of the index: 10,000 passages of 1,024
+  dimensions went from 147 MB to 808 MB in 20 rounds, and filling in vectors for 70,000 passages reached 9 GB.
+  Writes are now applied to the copy in memory, which grows by half when it is full and is read again only after
+  another process writes, into the same array while the vectors fit and otherwise into one half as large again.
+  The same 20 rounds now add 2 MB, and the search after a change takes 6 ms instead of 39 ms. While another
+  process filled in vectors for 40,000 passages of 768 dimensions, a search after each batch now peaks at 515 MB.
+- **A filtered search keeps a few megabytes of metadata, not every passage's.** It held each passage's whole
+  metadata (86 MB more for 72,856 passages) and read it again after any change (348 ms). It now keeps only the
+  fields filters look at, each value once: 5 MB, kept up to date by writes, so the search after a change takes
+  20 ms. Results are the same.
+- **A long question no longer holds up the server.** In a Korean question every pair of characters is a word,
+  and words found in nearly every passage made the keyword index rank all of them: 361 ms for 110 characters at
+  72,856 passages, during which nothing else ran. A question of more than 16 words, in an index of 5,000 passages
+  or more, is now searched first with the 16 rarest of the words the index holds. A word of several pieces (an
+  identifier such as `app_url`) is counted as the keyword index looks for it, the pieces next to each other, and a
+  word the index does not hold is never left out. That takes 13 ms, and the passage the question was written from
+  still comes first. A question of 16 words or fewer, a filtered search, and a long question whose words kept find
+  fewer passages than asked for search with every word, as before.
+- **Rebuilding the keyword index reads one passage at a time.** It read every passage's text into memory first.
+- **A long document is embedded and stored a batch at a time.** All of its vectors were held until the end: a
+  5-million-character document took 100 MB more, and a file at the 50 MB limit could take over a gigabyte. The
+  batch that marks the document as indexed is stored last, so a run that fails half way is tried again: a folder
+  pass and a sync go by that batch, and a document that holds passages of two versions is never taken for
+  unchanged. A run that succeeds deletes every stored passage past its own count, so what a failed longer run stored
+  goes with the next success. A failed run deletes nothing: another process may have stored the same passages
+  meanwhile.
+- **A passage the embedding model refuses no longer stops every other from getting a vector.** llama.cpp and
+  LM Studio answer "input is too large" for a passage longer than the model takes; the same batch was then asked
+  for again and again, and no passage got a vector. The refused passages are now found, set aside and searched by
+  keywords only, and the console and `doctor` say how many there are. Changing the model, or a day passing, gives
+  them another try. An endpoint that refuses everything (no model loaded) is told apart by a short probe, asked
+  again whenever a round gets nothing through and once more at the end, and is not mistaken for this: nothing is
+  set aside. An index file from an older version works as before when the new column cannot be added yet (the
+  file is read-only, or another process is writing, or an older version made the table again); refused passages
+  are then not looked for one by one, and a refused batch fails the round and is tried again after the usual pause.
+- **The embedding timeout covers the whole answer.** It covered only the headers: an endpoint that sent them and
+  then stalled held a search for five minutes, and a request that timed out kept running while the retry sent it
+  again. The request is now cancelled at the deadline.
+- **A remote MCP server that connects but cannot list its tools is hung up on.** Each try, and there is one on
+  every call to its tools, left a connection to it open.
 - **A note of blank lines or spaces no longer stops the server.** Cleaning text tried some patterns again from
   every line or every space: one 200,000-character note sent to `POST /inbox` held every client for 17 to 98
   seconds. Text is now cleaned in time proportional to its length (200,000 blank lines: 17 s before, under 5 ms

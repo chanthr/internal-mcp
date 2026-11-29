@@ -9,7 +9,6 @@
  * All prompts go through `SetupIO`, so tests drive the whole flow with scripted answers and fake services.
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { checkDrive, checkEmbedding, checkGithub, checkRailway, checkSlack, savedEmbeddingKey, type DriveCheck } from './checks.js';
@@ -28,7 +27,8 @@ import {
 import { isTrusted, trustEntryFor, validTrustEntry } from '../plugins/drive/trust.js';
 import { checkPostgresUrl, checkSqliteFile } from './checks.js';
 import { readEnvKeys, updateEnvFile } from './envfile.js';
-import { cli, shellQuote } from '../core/invocation.js';
+import { cli, installCommandLine, installPackage, shellQuote, stdioEntry } from '../core/invocation.js';
+import { expandHome } from '../core/paths.js';
 import { writeFileAtomic } from '../core/data_file.js';
 
 export interface SetupIO {
