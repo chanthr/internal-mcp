@@ -24,6 +24,7 @@ import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { getConfig, settingsDir } from '../../core/config.js';
 import { appRoot, dataDir } from '../../core/paths.js';
 import { withLock } from '../../core/lock.js';
+import { MAX_INTERVAL_MIN } from '../../core/env.js';
 import { isExcludedName } from '../drive/exclude.js';
 import { extractLocalFile, mimeForFileName } from '../drive/extract_text.js';
 import { backfillVectors, deleteFileVectors, indexText, makeChunkId } from '../drive/indexer.js';
@@ -119,12 +120,32 @@ function skipName(name: string): boolean {
   return name.startsWith('.') || isExcludedName(name);
 }
 
-/** Supported files under a folder. Symbolic links are not followed: they could point outside the folder, or loop. */
-export async function listLocalFiles(folder: LocalFolder): Promise<{ files: LocalFile[]; truncated: boolean }> {
+/** What could not be read while listing a folder: a subfolder (its path ends in "/") or a file, and why. */
+export interface Unlisted {
+  path: string;
+  why: string;
+}
+
+/**
+ * Supported files under a folder. Symbolic links are not followed: they could point outside the folder, or loop.
+ * Only the folder itself failing to open fails the listing. A subfolder or a file that cannot be read (no
+ * permission, removed while it was listed) is skipped and said in `unlisted`: one private subfolder does not hide
+ * the rest of the folder.
+ */
+export async function listLocalFiles(folder: LocalFolder): Promise<{ files: LocalFile[]; truncated: boolean; unlisted: Unlisted[] }> {
   const files: LocalFile[] = [];
+  const unlisted: Unlisted[] = [];
   let truncated = false;
+  const why = (e: unknown) => ((e as NodeJS.ErrnoException).code ?? (e instanceof Error ? e.message : String(e)));
   const walk = async (dir: string, rel: string): Promise<void> => {
-    const entries = await readdir(dir, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      if (!rel) throw e;
+      unlisted.push({ path: `${rel}/`, why: why(e) });
+      return;
+    }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const e of entries) {
       if (truncated) return;
@@ -136,7 +157,13 @@ export async function listLocalFiles(folder: LocalFolder): Promise<{ files: Loca
       } else if (e.isFile()) {
         const mimeType = mimeForFileName(e.name);
         if (!mimeType) continue;
-        const st = await stat(abs);
+        let st;
+        try {
+          st = await stat(abs);
+        } catch (err) {
+          unlisted.push({ path: relPath, why: why(err) });
+          continue;
+        }
         if (st.size > MAX_FILE_BYTES) continue;
         if (files.length >= MAX_FILES_PER_FOLDER) {
           truncated = true;
@@ -155,13 +182,17 @@ export async function listLocalFiles(folder: LocalFolder): Promise<{ files: Loca
     }
   };
   await walk(folder.path, '');
-  return { files, truncated };
+  return { files, truncated, unlisted };
 }
 
 /**
  * Turn a document id back into a file, or null when the id does not name a file inside a configured folder.
- * Checks the path three ways: no ".." or skipped segment in the id, the folder must be configured, and the real
- * path (after resolving links) must still be inside the folder's real path.
+ * Checks the path four ways: no ".." or skipped segment in the id, the folder must be configured, no step below the
+ * folder may be a link, and the real path (after resolving links) must still be inside the folder's real path.
+ *
+ * Links are refused as the scan refuses them (listLocalFiles): the exclusions and a person's folder scope are judged
+ * by the path in the id, so a link inside the folder (docs/public/team -> ../HR) would have read an excluded folder,
+ * or one outside the person's scope, under a path that passes both. The folder itself may be a link.
  */
 export async function resolveLocalId(id: string): Promise<(LocalFile & { folder: LocalFolder }) | null> {
   if (!isLocalId(id)) return null;
@@ -176,7 +207,11 @@ export async function resolveLocalId(id: string): Promise<(LocalFile & { folder:
   if (!mimeType) return null;
   const abs = join(folder.path, ...segments);
   try {
-    const [realFile, realFolder, info] = await Promise.all([realpath(abs), realpath(folder.path), lstat(abs)]);
+    // Every step from the first folder below the configured one down to the file itself.
+    const steps = await Promise.all(segments.map((_, i) => lstat(join(folder.path, ...segments.slice(0, i + 1)))));
+    if (steps.some((s) => s.isSymbolicLink())) return null;
+    const [realFile, realFolder] = await Promise.all([realpath(abs), realpath(folder.path)]);
+    const info = steps[steps.length - 1];
     if (!info.isFile() || !realFile.startsWith(realFolder + sep)) return null;
     return {
       folder,
@@ -269,6 +304,10 @@ export function folderReading(name: string): FolderReading | null {
 export function waitingForOcr(): string[] {
   return [...noText.keys()].filter((id) => /\.(pdf|png|jpe?g|webp)$/i.test(id));
 }
+/** The modified time at which a file was found to have no text, or undefined when it is not waiting. */
+export function noTextSince(id: string): string | undefined {
+  return noText.get(id);
+}
 /** A file was read by OCR and indexed: it no longer counts as having no text. */
 export function readByOcr(id: string): void {
   noText.delete(id);
@@ -345,6 +384,7 @@ function readFolders(log: (...a: unknown[]) => void): Promise<FolderScanResult |
     const r: FolderScanResult = { folders: folders.length, files: 0, indexed: 0, unchanged: 0, skipped: 0, removed: 0, errored: 0, unreadable: [] };
     const seen = new Set<string>();
     const keepPrefixes: string[] = [];
+    const keepIf: Array<(id: string) => boolean> = [];
     // What each document links to (graph.ts), written down beside the index: a document that has not changed
     // keeps what was read from it last time.
     const linksBefore = readLinkMap();
@@ -372,9 +412,18 @@ function readFolders(log: (...a: unknown[]) => void): Promise<FolderScanResult |
         log(`folder ${folder.path} has more than ${MAX_FILES_PER_FOLDER} files; only the first ${MAX_FILES_PER_FOLDER} are indexed (KNOWLEDGE_MAX_FILES)`);
       }
       const prefix = `${LOCAL_PREFIX}${folder.name}/`;
+      // What could not be read this time is not gone: its documents, and what was read from them, are kept.
+      const unlisted = (id: string) => listing.unlisted.some((u) => (u.path.endsWith('/') ? id.startsWith(prefix + u.path) : id === prefix + u.path));
+      if (listing.unlisted.length) {
+        keepIf.push(unlisted);
+        for (const u of listing.unlisted) if (u.path.endsWith('/')) r.unreadable.push(join(folder.path, u.path));
+        for (const [rel, entry] of Object.entries(known)) if (unlisted(prefix + rel)) links[rel] = entry;
+        const shown = listing.unlisted.slice(0, 3).map((u) => `${u.path} (${u.why})`).join(', ');
+        log(`folder ${folder.path}: could not read ${shown}${listing.unlisted.length > 3 ? ` and ${listing.unlisted.length - 3} more` : ''}; skipped, their documents are kept`);
+      }
       const at: FolderReading = { done: 0, total: listing.files.length };
       reading.set(folder.name, at);
-      for (const id of failed.keys()) if (id.startsWith(prefix)) failed.delete(id);
+      for (const id of failed.keys()) if (id.startsWith(prefix) && !unlisted(id)) failed.delete(id);
       for (const [n, file] of listing.files.entries()) {
         at.done = n;
         r.files++;
@@ -410,12 +459,12 @@ function readFolders(log: (...a: unknown[]) => void): Promise<FolderScanResult |
       }
       at.done = at.total;
       // A file that is gone is not a file without text any more.
-      if (!listing.truncated) for (const id of noText.keys()) if (id.startsWith(prefix) && !seen.has(id)) noText.delete(id);
+      if (!listing.truncated) for (const id of noText.keys()) if (id.startsWith(prefix) && !seen.has(id) && !unlisted(id)) noText.delete(id);
     }
     if (JSON.stringify(linksNow) !== JSON.stringify(linksBefore)) writeLinkMap(linksNow);
 
     for (const id of indexed.keys()) {
-      if (seen.has(id) || keepPrefixes.some((p) => id.startsWith(p))) continue;
+      if (seen.has(id) || keepPrefixes.some((p) => id.startsWith(p)) || keepIf.some((keep) => keep(id))) continue;
       await deleteFileVectors(id);
       r.removed++;
     }
@@ -440,7 +489,7 @@ export function startFolderScans(intervalMin: number, log: (...a: unknown[]) => 
     }
   };
   const next = () => {
-    _timer = setTimeout(() => void run().finally(next), intervalMin * 60_000);
+    _timer = setTimeout(() => void run().finally(next), Math.min(intervalMin, MAX_INTERVAL_MIN) * 60_000);
     _timer.unref?.();
   };
   void run().finally(next);
