@@ -16,6 +16,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { backgroundExec, hasTool, type Exec } from '../setup/auto.js';
 import { cloudflaredHome } from './tunnel.js';
+import { plainOutput } from '../core/plain_text.js';
 
 export type CliTool = 'gcloud' | 'gh' | 'cloudflared';
 export type CliAction = 'install' | 'sign-in';
@@ -95,7 +96,7 @@ export const lastLine = (text: string): string => plain(text).split('\n').map((l
 
 function view(run: Run | undefined): CliRun {
   if (!run) return NONE;
-  const text = plain(run.output);
+  const text = plainOutput(run.output);
   const going = !run.ended;
   const signIn = going && run.action === 'sign-in';
   return {
