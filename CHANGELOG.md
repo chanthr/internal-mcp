@@ -334,48 +334,63 @@ Changes that affect people who run or extend the server. Dates are release dates
 - **Google Sheets are read tab by tab.** Only the first tab was read and indexed.
 - **Google Docs with pictures are read in full.** The Markdown export carries pictures as base64, which used up
   `maxChars` and cut the text short. Picture data is now removed.
-- **Searching after a document changes no longer grows memory.** Every write to the built-in index threw away
-  the vectors held in memory, and the next search read them all into a new array. On macOS the freed arrays were
-  not reused, so each "add a document, then search" added the size of the index: 10,000 passages of 1,024
-  dimensions went from 147 MB to 808 MB in 20 rounds, and filling in vectors for 70,000 passages reached 9 GB.
-  Writes are now applied to the copy in memory, which grows by half when it is full and is read again only after
-  another process writes, into the same array while the vectors fit and otherwise into one half as large again.
-  The same 20 rounds now add 2 MB, and the search after a change takes 6 ms instead of 39 ms. While another
-  process filled in vectors for 40,000 passages of 768 dimensions, a search after each batch now peaks at 515 MB.
-- **A filtered search keeps a few megabytes of metadata, not every passage's.** It held each passage's whole
-  metadata (86 MB more for 72,856 passages) and read it again after any change (348 ms). It now keeps only the
-  fields filters look at, each value once: 5 MB, kept up to date by writes, so the search after a change takes
-  20 ms. Results are the same.
-- **A long question no longer holds up the server.** In a Korean question every pair of characters is a word,
-  and words found in nearly every passage made the keyword index rank all of them: 361 ms for 110 characters at
-  72,856 passages, during which nothing else ran. A question of more than 16 words, in an index of 5,000 passages
-  or more, is now searched first with the 16 rarest of the words the index holds. A word of several pieces (an
-  identifier such as `app_url`) is counted as the keyword index looks for it, the pieces next to each other, and a
-  word the index does not hold is never left out. That takes 13 ms, and the passage the question was written from
-  still comes first. A question of 16 words or fewer, a filtered search, and a long question whose words kept find
-  fewer passages than asked for search with every word, as before.
-- **Rebuilding the keyword index reads one passage at a time.** It read every passage's text into memory first.
-- **A long document is embedded and stored a batch at a time.** All of its vectors were held until the end: a
-  5-million-character document took 100 MB more, and a file at the 50 MB limit could take over a gigabyte. The
-  batch that marks the document as indexed is stored last, so a run that fails half way is tried again: a folder
-  pass and a sync go by that batch, and a document that holds passages of two versions is never taken for
-  unchanged. A run that succeeds deletes every stored passage past its own count, so what a failed longer run stored
-  goes with the next success. A failed run deletes nothing: another process may have stored the same passages
-  meanwhile.
-- **A passage the embedding model refuses no longer stops every other from getting a vector.** llama.cpp and
-  LM Studio answer "input is too large" for a passage longer than the model takes; the same batch was then asked
-  for again and again, and no passage got a vector. The refused passages are now found, set aside and searched by
-  keywords only, and the console and `doctor` say how many there are. Changing the model, or a day passing, gives
-  them another try. An endpoint that refuses everything (no model loaded) is told apart by a short probe, asked
-  again whenever a round gets nothing through and once more at the end, and is not mistaken for this: nothing is
-  set aside. An index file from an older version works as before when the new column cannot be added yet (the
-  file is read-only, or another process is writing, or an older version made the table again); refused passages
-  are then not looked for one by one, and a refused batch fails the round and is tried again after the usual pause.
-- **The embedding timeout covers the whole answer.** It covered only the headers: an endpoint that sent them and
-  then stalled held a search for five minutes, and a request that timed out kept running while the retry sent it
-  again. The request is now cancelled at the deadline.
-- **A remote MCP server that connects but cannot list its tools is hung up on.** Each try, and there is one on
-  every call to its tools, left a connection to it open.
+- **A note of blank lines or spaces no longer stops the server.** Cleaning text tried some patterns again from
+  every line or every space: one 200,000-character note sent to `POST /inbox` held every client for 17 to 98
+  seconds. Text is now cleaned in time proportional to its length (200,000 blank lines: 17 s before, under 5 ms
+  now), and ordinary text comes out as before.
+- **One long word no longer stops the server while it is cut into passages.** The tokenizer's work on a run with no
+  space in it grows with the square of its length, and the chunker counted the same text several times and again
+  at every step of a search: 8,000 Korean characters without a space took 1 s, 100 KB of "a" 29 s, 100 KB of "|"
+  50 s. Text is now counted word by word, each word once per document, and a run of more than 768 bytes with no
+  word end in it in pieces of 32 characters (each of those cases now takes under 50 ms).
+- **Cutting documents no longer slows down after many words never seen before.** The tokenizer keeps the words it
+  was given in a list of 100,000 that grows slow once full: after a megabyte of new words, each document of 200,000
+  characters took up to 1.7 s, and one of 4 MB took 18 s. The list is now emptied before it fills: 0.12 s and 5 s.
+- **Cutting many large documents no longer keeps them in memory.** A word the tokenizer keeps to count it faster
+  was a slice of its document, and kept the whole document alive: 60 logs of 4 MB held 233 MB after they were cut.
+  It now keeps a copy of the word.
+- **No character is lost where a long sentence is cut.** A cut could fall between the two halves of an emoji or a
+  rare Chinese character, and both halves were dropped.
+- **No passage is larger than the size it is cut to.** Sentences, paragraphs, table rows and small sections were
+  packed by the sum of their own sizes, and joined they could come to more: 4,000 short release notes in a row made
+  one passage of 62,000 tokens, more than an embedding model takes, and ordinary text went a few tokens over in 8%
+  of passages. A passage is now counted as it is joined and stored, and never goes over (with the overlap from the
+  passage before on top, as before). Where a passage went over, it is cut differently now; other passages are the
+  same as before.
+- **A heading line followed by many spaces no longer stops the server.** The heading pattern tried every split of
+  the spaces: 200,000 spaces took 15 s.
+- **Front matter with many keys no longer stops the server.** The YAML parser compared every key with every other
+  one (40,000 keys: 5 s). Front matter over 64 KB is not read for metadata.
+- **A passage of thousands of blank lines is counted for tables in time.** The pattern that counts table rows read
+  every blank line on to the end of the run (40,000 lines: 2 to 9 s).
+- **A document that contains a special token string such as `<|endoftext|>` is indexed.** The tokenizer refused
+  it, and the document was listed as one that could not be indexed. Such strings are now text like any other.
+- **Pictures embedded as base64 in Markdown and text files are dropped before indexing**, as they already were for
+  Google Docs. A Markdown file with one picture of 1.6 MB took 7.5 s to cut and became 374 passages of letters
+  sent to the embedding model. Its alt text stays in its place. A picture whose data is under 1 KB (a dot, an icon,
+  an example in code) is kept.
+- **A `.docx` with paragraphs that never close is read in one pass.** A file of 1.6 KB holding 1 MB of such XML
+  took 25 s to read (the 64 MB a part may hold: hours). It now takes milliseconds.
+- **An `.xlsx` no longer makes millions of commas out of the size it says it has.** A file of 1.5 KB with one cell
+  that said it spanned 200,000 rows by 100 columns became 20 million commas in 4 s, one that said a million rows by
+  16,384 columns would have run for an hour, and 1,000 tabs with two cells far apart took 12 s. A tab's own range is
+  used when it is no larger than what is left of 2,000,000 cells for the whole workbook, and otherwise the range of
+  the cells that are there; only rows that hold a cell are visited, empty rows are left out, a tab is read to
+  100,000 rows and a workbook to 10 million characters of CSV (a file of 44 KB whose 3,000 cells shared one text
+  of 32,767 characters became 98 MB of text), and where reading stops, or a tab says it runs past what is read, a
+  line says so.
+- **Comparing ways of cutting no longer holds the server.** It cut 200 sample documents in one go, five ways in a
+  row (up to 2.3 s each). Other requests now wait at most one document.
+- **The Wiki page no longer lists every folder while a run goes.** It asks how far the run is every 1.5 s, and each
+  answer read every file's details again (20,000 files: about 0.2 s each time, for the whole run). While a run
+  goes the answer comes from what the run listed when it started; a document added meanwhile is counted when the
+  run ends.
+- **Listing conversations no longer reads every conversation.** The list was read from all of them after every
+  answer (500 conversations of 150 KB: 74 MB, a quarter of a second). It is now kept beside them and made again
+  from the files when it is missing, cannot be read, or a file changed.
+- **Saving a file no longer makes the next search build the link graph again.** The links file changes whenever a
+  document's modified time does, and the next `search_knowledge` built the whole graph again (20,000 documents:
+  0.25 s). The graph is now built again only when titles, other names or links change.
 
 ## 0.3.2
 
