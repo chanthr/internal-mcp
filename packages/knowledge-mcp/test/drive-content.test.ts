@@ -21,6 +21,9 @@ const { getRetryList, setRetryList } = await import('../src/plugins/drive/sync_s
 
 const filler = (word: string) => Array.from({ length: 80 }, (_, i) => `${word} ${i}`).join(' ');
 /** Milliseconds `f` takes. The bounds below are generous: each case took seconds or minutes before. */
+// Time limits are set for a machine running this file alone. On a CI runner the other test files run beside it on
+// two cores, so a limit there is three times as long: still far below the seconds the bugs these tests guard took.
+const budget = (ms: number): number => (process.env.CI ? ms * 3 : ms);
 const ms = (f: () => unknown): number => {
   const at = performance.now();
   f();
@@ -135,14 +138,14 @@ test('cleaning: text anyone can send is cleaned in time, and ordinary text as be
   ];
   for (const [name, text] of hostile) {
     const took = ms(() => cleanExtractedText(text));
-    assert.ok(took < 500, `${name}: ${Math.round(took)} ms`);
+    assert.ok(took < budget(500), `${name}: ${Math.round(took)} ms`);
   }
   for (const [name, text] of [
     ['"![" over and over', `[i]: <data:image/png;base64,AA>\n${'!['.repeat(100_000)}`],
     ['pictures with no closing parenthesis', '![](data:image/png;base64,'.repeat(8_000)],
   ]) {
     const took = ms(() => stripEmbeddedImages(text));
-    assert.ok(took < 500, `${name}: ${Math.round(took)} ms`);
+    assert.ok(took < budget(500), `${name}: ${Math.round(took)} ms`);
   }
   // What ordinary text becomes is unchanged: LaTeX wrappers, tags, entities, page markers, trailing spaces.
   const page = ['\\section{Introduction}  ', 'Text with <b>bold</b> and <span class="x">a span</span><br/>next line &amp; more &lt;tags&gt;, 3 < 4.', '', '', '', '-- 1 of 2 --', '\\textbf{Key} point\t', '  -- 2 of 2 --  ', '한국어 문장입니다. ', 'Last line.'].join('\n');
@@ -161,7 +164,7 @@ test('chunker: one long word is cut in time, and every piece is within the cap',
   ] as const) {
     let chunks: ReturnType<typeof chunkMarkdown> = [];
     const took = ms(() => (chunks = chunkMarkdown(text, p)));
-    assert.ok(took < 500, `${name}: ${Math.round(took)} ms`);
+    assert.ok(took < budget(500), `${name}: ${Math.round(took)} ms`);
     assert.ok(chunks.length > 0, name);
     // A passage is the piece and the overlap before it ("…" and a blank line count a few tokens more), read whole.
     // What is reported for it is never less than that.
@@ -275,7 +278,7 @@ test('chunker: paragraphs and rows with no word end between them are joined in t
   let slashes = '';
   while (slashes.length < 200_000) slashes += `${'/'.repeat(1 + rnd(3))}\n\n`;
   const atCap800 = ms(() => chunkMarkdown(slashes, sized(800)));
-  assert.ok(atCap800 < 500, `paragraphs of one to three "/": ${Math.round(atCap800)} ms`);
+  assert.ok(atCap800 < budget(500), `paragraphs of one to three "/": ${Math.round(atCap800)} ms`);
   for (const [name, md] of [
     ['paragraphs of "/"', `# T\n\n${'/\n\n'.repeat(66_000)}`],
     ['paragraphs of "/="', `# T\n\n${'/=\n\n'.repeat(50_000)}`],
@@ -283,7 +286,7 @@ test('chunker: paragraphs and rows with no word end between them are joined in t
   ] as const) {
     let chunks: ReturnType<typeof chunkMarkdown> = [];
     const took = ms(() => (chunks = chunkMarkdown(md, sized(4000))));
-    assert.ok(took < 500, `${name}: ${Math.round(took)} ms`);
+    assert.ok(took < budget(500), `${name}: ${Math.round(took)} ms`);
     // Read whole, a passage of these is one word to the tokenizer, slow to read: the first two are read.
     for (const c of chunks.slice(0, 2)) {
       const t = trueTokens(c.content);
@@ -312,7 +315,7 @@ test('chunker: words not seen before do not slow the documents after them', () =
   };
   encode(words(1_000_000));
   const took = ms(() => chunkMarkdown(words(200_000), DEFAULT_PROFILE));
-  assert.ok(took < 500, `${Math.round(took)} ms`);
+  assert.ok(took < budget(500), `${Math.round(took)} ms`);
 });
 
 test('chunker: a long run of digits is not counted short', () => {
@@ -396,7 +399,7 @@ test('chunker: small sections are not joined past the cap', () => {
 test('chunker: a heading followed by many spaces is read in time', () => {
   // The heading pattern tried every split of the spaces after "#": 200,000 spaces took 15 seconds.
   const took = ms(() => chunkMarkdown(cleanExtractedText(`Notes\n#${' '.repeat(200_000)}x y\nend`)));
-  assert.ok(took < 500, `${Math.round(took)} ms`);
+  assert.ok(took < budget(500), `${Math.round(took)} ms`);
   // What a heading is has not changed.
   assert.deepEqual(['# Title', '###### Six', '####### Seven', '#Tight', '#   ', '# a\u2028b', '##\tTabbed  '].map(headingOf), [
     { level: 1, text: 'Title' },
@@ -414,7 +417,7 @@ test('chunker: front matter is read in time, and as before', () => {
   const many = `---\n${Array.from({ length: 40_000 }, (_, i) => `k${i}: v`).join('\n')}\n---\nbody text`;
   let parsed: ReturnType<typeof parseFrontmatter> = { frontmatter: {}, body: '' };
   const took = ms(() => (parsed = parseFrontmatter(many)));
-  assert.ok(took < 500, `${Math.round(took)} ms`);
+  assert.ok(took < budget(500), `${Math.round(took)} ms`);
   // Too long for a header: not read for metadata, and still cut off from the body.
   assert.deepEqual(parsed, { frontmatter: {}, body: 'body text' });
   const some = `---\n${Array.from({ length: 5_000 }, (_, i) => `k${i}: v${i}`).join('\n')}\n---\nbody`;
@@ -429,7 +432,7 @@ test('chunker: tables are counted line by line, in time, as before', () => {
   // Every blank line was read on to the end of the run (\s crossed lines): 40,000 lines took two to nine seconds.
   for (const blank of ['\u3000\n', ' \r\n', ' \n']) {
     const took = ms(() => countTables(`| a | b |\n|---|---|\n${blank.repeat(40_000)}x`));
-    assert.ok(took < 500, `${JSON.stringify(blank)}: ${Math.round(took)} ms`);
+    assert.ok(took < budget(500), `${JSON.stringify(blank)}: ${Math.round(took)} ms`);
   }
   // A table with an empty row next to its separator is one table, as before.
   assert.equal(countTables('| a | b |\n| | |\n|---|---|\n| 1 | 2 |'), 1);
@@ -442,7 +445,7 @@ test('chunker: pictures that never close are looked for in time in a passage of 
   const md = '# h\n\n![\n\n'.repeat(20_000);
   let chunks: ReturnType<typeof chunkMarkdown> = [];
   const took = ms(() => (chunks = chunkMarkdown(md, DEFAULT_PROFILE)));
-  assert.ok(took < 500, `${Math.round(took)} ms`);
+  assert.ok(took < budget(500), `${Math.round(took)} ms`);
   assert.ok(chunks.length > 1 && chunks.every((c) => trueTokens(c.content) <= DEFAULT_PROFILE.maxTokens + DEFAULT_PROFILE.overlapTokens + 4));
   // A picture that does close still has its address moved out of the text.
   const [c] = chunkMarkdown('# Report\n\nSee ![the chart](https://example.com/chart.png) for the numbers.', DEFAULT_PROFILE);
@@ -527,7 +530,7 @@ test('extraction: in a file someone wrote, small pictures are kept and large one
     `${'[x]: <data:image/png;base64,AAAAAAAAAA\n'.repeat(50_000)}${'![][x]'.repeat(50_000)}`,
   ]) {
     const took = ms(() => stripEmbeddedImages(text, { written: true }));
-    assert.ok(took < 500, `${Math.round(took)} ms`);
+    assert.ok(took < budget(500), `${Math.round(took)} ms`);
   }
 });
 
@@ -560,7 +563,7 @@ test('workbook: what a sheet says of its size is not believed past what is read,
   for (const [ref, rows] of [['A1:CV200000', '200,000'], ['A1:XFD1048576', '1,048,576']]) {
     const { text, took } = await timed(workbook(ref));
     assert.equal(text, `## S\nonly\n(The tab says it runs to row ${rows}; rows after 100,000 are not read.)`, ref);
-    assert.ok(took < 500, `${ref}: ${Math.round(took)} ms`);
+    assert.ok(took < budget(500), `${ref}: ${Math.round(took)} ms`);
   }
   // Rows past 100,001 are not read. After rows that stop well before, they went without a word (found by review: 10
   // rows and a total on row 150,001); after an empty row 100,001 too. Now the tab's own word is passed on.
@@ -570,15 +573,15 @@ test('workbook: what a sheet says of its size is not believed past what is read,
   assert.equal(await workbookText(workbook('A1:C200000', { 5: ['A', 'C'], 10: ['B'] })), `## S\nonly,,\nfar,,far\n,far,\n${says('200,000')}`);
   // A real cell at the far edge: read, and only the rows that hold a cell are visited.
   const far = await timed(workbook('A1:XFD90000', { 90000: ['XFD'] }));
-  assert.ok(far.took < 500, `${Math.round(far.took)} ms`);
+  assert.ok(far.took < budget(500), `${Math.round(far.took)} ms`);
   assert.ok(far.text.startsWith('## S\nonly,,,') && far.text.endsWith(',far') && far.text.length < 40_000, far.text.slice(0, 40));
   // Rows past what the budget allows are not written, and the text says so: 200 rows 16,384 cells wide.
   const wide = await timed(workbook('A1:XFD200', Object.fromEntries(Array.from({ length: 199 }, (_, i) => [i + 2, ['A', 'XFD']]))));
-  assert.ok(wide.took < 500, `${Math.round(wide.took)} ms`);
+  assert.ok(wide.took < budget(500), `${Math.round(wide.took)} ms`);
   assert.match(wide.text, /\n\(Only rows up to 122 are read\.\)$/);
   // Many tabs whose two cells are far apart: each said 2,000,000 cells and was walked whole (1,000 tabs: 12 seconds).
   const many = await timed(workbook('A1:T100000', { 100000: ['T'] }, 300));
-  assert.ok(many.took < 1500, `${Math.round(many.took)} ms`);
+  assert.ok(many.took < budget(1500), `${Math.round(many.took)} ms`);
   assert.equal(many.text.split('## S').length - 1, 300);
   // A tab that begins further in is written from where it says it begins, as before; empty rows are left out.
   assert.equal(await workbookText(workbook('A1:C3', { 3: ['C'] })), '## S\nonly,,\n,,far');
@@ -597,6 +600,6 @@ test('workbook: what a sheet says of its size is not believed past what is read,
     const sharedText = await timed(XLSX.write(shared, { type: 'buffer', bookType: 'xlsx', bookSST: true, compression: true }) as Buffer);
     assert.ok(sharedText.text.length <= 10_000_100, `${sharedText.text.length} characters`);
     assert.match(sharedText.text, new RegExp(`\\n\\(Only rows up to ${read} are read\\.\\)$`));
-    assert.ok(sharedText.took < 500, `${Math.round(sharedText.took)} ms`);
+    assert.ok(sharedText.took < budget(500), `${Math.round(sharedText.took)} ms`);
   }
 });
