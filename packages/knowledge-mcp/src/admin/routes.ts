@@ -15,12 +15,12 @@ import { createSkill, installFromFolder, installFromGithub, listSkills, oneLine 
 import { INBOX, listNotes, NOTES, readNote } from '../plugins/knowledge/notes.js';
 import { listFonts, MAX_FONT_BYTES, readFont, removeFont, saveFont } from './fonts.js';
 import { deleteChat, historyOf, listChats, newChat, readChat, writeChat, type StoredTurn } from './chats.js';
+import { commandsOf, decide, runCommand, TERMINAL_TOOL, terminalOn, terminalTool, type TerminalEvent } from './terminal.js';
 import { vectorStatus } from '../plugins/drive/indexer.js';
 import { autoView, maybeRunWiki, setAuto } from '../plugins/knowledge/wiki_auto.js';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, rmSync, writeFileSync, chmodSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import express, { type Express, type Request, type Response } from 'express';
 import { z } from 'zod';
@@ -28,8 +28,9 @@ import { configSource, getConfig, settingsDir } from '../core/config.js';
 import { authStore, CONSOLE_EMAIL } from '../core/context.js';
 import { logToolCall } from '../store/tool_log.js';
 import type { AuthContext } from '../core/auth.js';
-import { cli, stdioEntry } from '../core/invocation.js';
-import { addToClient, CLIENT_IDS, describeClients, type Entry } from './clients.js';
+import { cli, installCommandLine, stdioEntry } from '../core/invocation.js';
+import { expandHome } from '../core/paths.js';
+import { addToClient, CLIENT_IDS, cursorLink, describeClients, installForEntry, type Entry } from './clients.js';
 import { getStore } from '../store/index.js';
 import type { Registry } from '../plugin/registry.js';
 import { isOAuthConfigured, OAUTH_ISSUER_URL, oauthGoogleProblems, oauthSignIns } from '../core/oauth.js';
@@ -60,7 +61,7 @@ import { cutMark, indexProfile, knownPrefixes, LEGACY_CUT } from '../plugins/dri
 import { measureView, startMeasure, stopMeasure, WAYS } from '../plugins/knowledge/measure.js';
 import { isTrusted, trustEntryFor, validTrustEntry } from '../plugins/drive/trust.js';
 import { checkDriveCredentials, checkEmbedding, listEmbeddingModels, checkGithub, checkPostgresUrl, checkRailway, checkSlack, checkSqliteFile } from '../setup/checks.js';
-import { addTrusted, BUILT_IN, configuredFolders, readConfigFile, refuseLiteralSecrets, runSetupCommand, trustedList } from '../setup/commands.js';
+import { addTrusted, BUILT_IN, configuredFolders, readConfigFile, refuseLiteralSecrets, runSetupCommand, trustedList, writeConfigFile } from '../setup/commands.js';
 import { readEnvKeys, readEnvValues, updateEnvFile } from '../setup/envfile.js';
 import { countDocuments } from '../setup/wizard.js';
 import { backgroundExec, createDriveServiceAccount, gcloudAccount } from '../setup/auto.js';
@@ -338,12 +339,14 @@ export function mountConsole(app: Express, registry: Registry): boolean {
     }, 'a full address that starts with http:// or https://');
 
   const modelName = visible(200).regex(/^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/, 'a model name');
+  /** The embedding endpoint saved now, without a trailing slash: undefined for OpenAI's own. */
+  const savedEmbeddingBase = (): string | undefined => process.env.EMBEDDING_BASE_URL?.trim().replace(/\/+$/, '') || undefined;
   /**
    * The embedding key that is already saved, for the endpoint it was saved for and no other: a key is never sent
    * to an address it was not given for.
    */
   const savedEmbeddingKey = (baseUrl: string | undefined): string | undefined => {
-    const savedBase = process.env.EMBEDDING_BASE_URL?.trim().replace(/\/+$/, '') || undefined;
+    const savedBase = savedEmbeddingBase();
     if (!baseUrl) return process.env.OPENAI_API_KEY?.trim() || (savedBase ? undefined : process.env.EMBEDDING_API_KEY?.trim()) || undefined;
     return baseUrl === savedBase ? process.env.EMBEDDING_API_KEY?.trim() || undefined : undefined;
   };
@@ -395,6 +398,8 @@ export function mountConsole(app: Express, registry: Registry): boolean {
         const profile = indexProfile();
         index = {
           ...s,
+          // Passages without a vector because the model refused them: not waiting, so not counted as being made.
+          refused: await local.refusedVectors(DRIVE_COLLECTION),
           meaning: embeddingsConfigured() && !problem,
           problem,
           vectorsFrom: made && made.vectors > 0 ? made.model ?? 'another model' : null,
@@ -518,7 +523,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
     wrap(async (req, res) => {
       if (!mustEdit(res)) return;
       const { path } = z.object({ path: oneLine(1000).min(1) }).parse(req.body);
-      const full = resolve(settingsDir(), path.trim().replace(/^~(?=$|\/)/, homedir()));
+      const full = resolve(settingsDir(), expandHome(path.trim()));
       const r = await setup(['folder', full], settingsDir());
       if (!r.ok) return refuse(res, 422, firstLine(r.lines));
       change(res, { path: full });
@@ -534,7 +539,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       const before: Array<{ path: string }> = Array.isArray(config.folders) ? config.folders : [];
       config.folders = before.filter((f) => resolve(dir, f.path) !== resolve(dir, path));
       if (config.folders.length === before.length) return refuse(res, 404, 'That folder is not in the list.');
-      writeFileSync(join(dir, 'mcp.config.json'), `${JSON.stringify(config, null, 2)}\n`);
+      writeConfigFile(dir, config);
       change(res);
     }),
   );
@@ -823,11 +828,15 @@ export function mountConsole(app: Express, registry: Registry): boolean {
         if (!baseUrl && !apiKey) return refuse(res, 422, 'OpenAI needs an API key.');
         const r = await checkEmbedding({ baseUrl, model: body.model || undefined, apiKey });
         const standard = !baseUrl && r.model === 'text-embedding-3-small';
+        // The saved key stays only for the address it was given for, as for the language model and OCR above. Kept
+        // for a new address, it would be sent there with every request for vectors after the restart.
+        const moved = baseUrl !== savedEmbeddingBase();
+        const ownKey = typed && baseUrl ? { EMBEDDING_API_KEY: typed } : moved ? { EMBEDDING_API_KEY: undefined } : {};
         updateEnvFile(
           envPath,
           baseUrl
-            ? { EMBEDDING_BASE_URL: baseUrl, EMBEDDING_MODEL: r.model, EMBEDDING_DIM: String(r.dim), ...(typed ? { EMBEDDING_API_KEY: typed } : {}) }
-            : { ...(typed ? { OPENAI_API_KEY: typed } : {}), EMBEDDING_BASE_URL: undefined, EMBEDDING_MODEL: standard ? undefined : r.model, EMBEDDING_DIM: standard ? undefined : String(r.dim) },
+            ? { EMBEDDING_BASE_URL: baseUrl, EMBEDDING_MODEL: r.model, EMBEDDING_DIM: String(r.dim), ...ownKey }
+            : { ...(typed ? { OPENAI_API_KEY: typed } : {}), ...ownKey, EMBEDDING_BASE_URL: undefined, EMBEDDING_MODEL: standard ? undefined : r.model, EMBEDDING_DIM: standard ? undefined : String(r.dim) },
         );
         return change(res, { found: `${r.model} (${r.dim} dimensions)` });
       }
@@ -1128,7 +1137,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       else knowledge.index = next;
       if (Object.keys(knowledge).length) config.knowledge = knowledge;
       else delete config.knowledge;
-      writeFileSync(join(dir, 'mcp.config.json'), `${JSON.stringify(config, null, 2)}\n`);
+      writeConfigFile(dir, config);
       change(res, { note: 'Saved. Documents are cut the new way as the folders are read again, starting now.' });
     }),
   );
@@ -1217,7 +1226,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
         conn = { type: 'postgres', urlEnv: envName };
       } else if (b.type === 'sqlite') {
         if (!b.path?.trim()) return refuse(res, 422, 'Enter the path of the database file.');
-        const full = resolve(dir, b.path.trim().replace(/^~(?=$|\/)/, homedir()));
+        const full = resolve(dir, expandHome(b.path.trim()));
         const r = await checkSqliteFile(b.name, full);
         found = `${r.version}, ${r.tables} table${r.tables === 1 ? '' : 's'}`;
         conn = { type: 'sqlite', path: full };
@@ -1237,7 +1246,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       const problems = tools.success ? dataConfigProblems(parsed, tools.data).filter((p) => p.path[0] === 'connections' || p.message.includes(`"${b.name}"`)) : [];
       if (problems.length) return refuse(res, 422, problems.map((p) => p.message).join(' '));
       config.connections = all;
-      writeFileSync(join(dir, 'mcp.config.json'), `${JSON.stringify(config, null, 2)}\n`);
+      writeConfigFile(dir, config);
       change(res, { found });
     }),
   );
@@ -1252,7 +1261,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       const used = (Array.isArray(config.tools) ? config.tools : []).filter((t: { connection?: string }) => t.connection === name).length;
       if (used) return refuse(res, 409, `${used} tool${used === 1 ? ' uses' : 's use'} this connection. Remove ${used === 1 ? 'it' : 'them'} first.`);
       delete config.connections[name];
-      writeFileSync(join(dir, 'mcp.config.json'), `${JSON.stringify(config, null, 2)}\n`);
+      writeConfigFile(dir, config);
       change(res);
     }),
   );
@@ -1311,7 +1320,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       const raw = readConfigFile(dir);
       const rawList: Array<{ name: string }> = Array.isArray(raw.tools) ? raw.tools : [];
       raw.tools = [...rawList.filter((t) => t.name !== tool.name), req.body];
-      writeFileSync(join(dir, 'mcp.config.json'), `${JSON.stringify(raw, null, 2)}\n`);
+      writeConfigFile(dir, raw);
       change(res);
     }),
   );
@@ -1325,7 +1334,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       const next = list.filter((t) => t.name !== String(req.params.name));
       if (next.length === list.length) return refuse(res, 404, 'There is no such declared tool.');
       raw.tools = next;
-      writeFileSync(join(dir, 'mcp.config.json'), `${JSON.stringify(raw, null, 2)}\n`);
+      writeConfigFile(dir, raw);
       change(res);
     }),
   );
@@ -1360,11 +1369,15 @@ export function mountConsole(app: Express, registry: Registry): boolean {
    */
   // One that writes is offered as well: save_note, which writes only new notes into this server's notes/ folder
   // (and replaces notes it wrote there): the person asks the chat to keep what it made.
-  const chatTools = (): ChatTool[] =>
-    registry
+  // And run_command (terminal.ts), which is not an MCP tool: the console's chat only, and each command runs only
+  // after the person approves it on this page.
+  const chatTools = (): ChatTool[] => [
+    ...registry
       .listTools(pingTool)
-      .filter((t) => t.name !== pingTool.name && (t.annotations?.readOnlyHint === true || t.name === 'save_note') && /^[a-zA-Z0-9_-]{1,64}$/.test(t.name))
-      .map((t) => ({ name: t.name, description: t.description ?? '', inputSchema: (t.inputSchema ?? {}) as Record<string, unknown> }));
+      .filter((t) => t.name !== pingTool.name && t.name !== TERMINAL_TOOL && (t.annotations?.readOnlyHint === true || t.name === 'save_note') && /^[a-zA-Z0-9_-]{1,64}$/.test(t.name))
+      .map((t) => ({ name: t.name, description: t.description ?? '', inputSchema: (t.inputSchema ?? {}) as Record<string, unknown> })),
+    ...(terminalOn() ? [terminalTool()] : []),
+  ];
   /** The skills there are, by name and what each is for: the model reads one with use_skill when a task calls for it. */
   const skillsLine = (): string => {
     // One short line each, and not more than SKILL_LINES of them: a skill costs little until it is read.
@@ -1381,6 +1394,8 @@ export function mountConsole(app: Express, registry: Registry): boolean {
     'When the person asks to keep something (notes on a document, a summary), save it with save_note; it goes into the notes folder of this server.',
     'Answer in the language of the question.',
   ].join('\n');
+  const TERMINAL_RULES =
+    '\n\nWhen a task needs something installed (a skill, a font, a library) or a short script run, use run_command. The person approves each command before it runs, so explain in `why` what it does. Install skills into the skills folder the tool names; one that is there is ready for use_skill at once.';
   api.get('/chat', wrap(async (_req, res) => void res.json({ tools: chatTools().map((t) => t.name), left: registry.listTools(pingTool).filter((t) => t.name !== pingTool.name).length - chatTools().length })));
   // ── Skills (plugins/knowledge/skills.ts): installed from GitHub or a folder, or written here ──
   api.get('/skills', wrap(async (_req, res) => void res.json({ skills: listSkills() })));
@@ -1489,13 +1504,23 @@ export function mountConsole(app: Express, registry: Registry): boolean {
     wrap(async (req, res) => {
       const chat = readChat(String(req.params.id));
       if (!chat) return refuse(res, 404, 'There is no such conversation.');
-      res.json(chat);
+      // A command waiting for the person, or running: shown when the conversation is opened again (terminal.ts).
+      res.json({ ...chat, commands: commandsOf(chat.id) });
     }),
   );
   api.delete(
     '/chats/:id',
     wrap(async (req, res) => {
       if (!deleteChat(String(req.params.id))) return refuse(res, 404, 'There is no such conversation.');
+      res.json({ ok: true });
+    }),
+  );
+  // The person's answer to a command the chat asked to run.
+  api.post(
+    '/chat/commands/:id',
+    wrap(async (req, res) => {
+      const { run } = z.object({ run: z.boolean() }).strict().parse(req.body);
+      if (!decide(String(req.params.id), run)) return refuse(res, 404, 'That command is not waiting for an answer any more.');
       res.json({ ok: true });
     }),
   );
@@ -1537,8 +1562,12 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       res.on('close', () => {
         if (!res.writableEnded) stop.abort();
       });
-      const send = (e: ChatEvent | { type: 'chat'; id: string; title: string }) => {
-        if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(e)}\n`);
+      const send = (e: ChatEvent | TerminalEvent | { type: 'chat'; id: string; title: string }) => {
+        if (res.writableEnded || res.destroyed) return;
+        // A page that does not read (a frozen tab) is not sent a command's output to keep in memory here: the
+        // result carries the output, and the page reads it from there.
+        if (e.type === 'output' && res.writableLength > 1_000_000) return;
+        res.write(`${JSON.stringify(e)}\n`);
       };
       // What the page is sent is kept with the conversation as well.
       const emit = (e: ChatEvent) => {
@@ -1557,11 +1586,12 @@ export function mountConsole(app: Express, registry: Registry): boolean {
             system:
               `${CHAT_RULES}\n\nWhat this server tells the assistants that connect to it:\n${instructions}` +
               skillsLine() +
+              (terminalOn() ? TERMINAL_RULES : '') +
               (left ? `\n\nThis conversation is longer than what you are given: its first ${left} message${left === 1 ? ' is' : 's are'} left out.` : ''),
             history,
             message: body.message,
             tools: chatTools(),
-            run: async (name, input) => runAsConsole(name, input),
+            run: async (name, input, id) => (name === TERMINAL_TOOL ? runCommand(input, { chatId: chat.id, callId: id, signal: stop.signal, say: send }) : runAsConsole(name, input)),
             emit,
             signal: stop.signal,
           },
@@ -1601,6 +1631,9 @@ export function mountConsole(app: Express, registry: Registry): boolean {
       res.json({
         name: entry.name,
         url,
+        // The entry runs a copy of the server installed in the settings folder, and it is not there yet: Add
+        // installs it first. This is the same install, to type by hand.
+        install: entry.install ? installCommandLine(entry.install) : null,
         clients: describeClients(entry),
         http: JSON.stringify({ mcpServers: { [entry.name]: { url, headers: { Authorization: 'Bearer <key>' } } } }, null, 2),
       });
@@ -1610,7 +1643,12 @@ export function mountConsole(app: Express, registry: Registry): boolean {
     '/clients/:id/add',
     wrap(async (req, res) => {
       const id = z.enum(CLIENT_IDS).parse(req.params.id);
-      res.json({ ok: true, message: addToClient(id, clientEntry()) });
+      const entry = clientEntry();
+      // Nothing is installed for a client that is not on this machine: addToClient says so instead.
+      const installed = describeClients(entry).find((c) => c.id === id)?.installed ? await installForEntry(entry) : null;
+      // Cursor adds a server through its own link, which the page opens once the copy is in place.
+      if (id === 'cursor') return res.json({ ok: true, link: cursorLink(entry), message: `${installed ?? ''} Confirm in Cursor.`.trim() });
+      res.json({ ok: true, message: [installed, addToClient(id, entry)].filter(Boolean).join(' ') });
     }),
   );
 
@@ -1712,7 +1750,7 @@ export function mountConsole(app: Express, registry: Registry): boolean {
   // The browser comes back from Railway or Google. It carries no console token (it arrives from another site), so
   // this accepts only the answer to a sign-in started from the console minutes ago, and saves nothing by itself.
   router.get(CALLBACK_PATH.replace(/^\/console/, ''), (req, res) => {
-    void finishChatgptSignIn(req.query as Record<string, unknown>).then((r) => {
+    void finishChatgptSignIn(req.query as Record<string, unknown>).catch((e: unknown) => ({ ok: false, text: `The sign-in could not be finished (${e instanceof Error ? e.message : String(e)}). Start it again from the console.` })).then((r) => {
       const text = r.text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
       res
         .status(r.ok ? 200 : 400)

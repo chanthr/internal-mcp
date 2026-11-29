@@ -8,7 +8,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -49,6 +49,8 @@ writeFileSync(join(docs, 'node_modules', 'pkg', 'README.md'), '# pkg\n\nProducti
 writeFileSync(join(docs, 'image.png'), 'not really a png');
 writeFileSync(join(outside, 'secret.md'), '# Secret\n\nNever index this file.\n');
 symlinkSync(join(outside, 'secret.md'), join(docs, 'link.md'));
+// A link inside the folder to an excluded folder, under a path that passes the exclusions and the guides scope.
+symlinkSync(join('..', 'HR'), join(docs, 'guides', 'team'));
 
 for (const k of Object.keys(process.env)) if (/^(QDRANT_|OPENAI_|EMBEDDING_|GOOGLE_|KNOWLEDGE_)/.test(k)) delete process.env[k];
 Object.assign(process.env, {
@@ -117,6 +119,7 @@ test('read_document: by id, and never outside the folder or the caller\'s scope'
     'local:docs/../secret.md',
     'local:docs/guides/../../etc/passwd',
     'local:docs/link.md', // a link that points outside the folder
+    'local:docs/guides/team/salaries.md', // through a link inside the folder, into an excluded one
     'local:docs/HR/salaries.md', // excluded folder
     'local:docs/node_modules/pkg/README.md',
     'local:docs/image.png',
@@ -128,8 +131,9 @@ test('read_document: by id, and never outside the folder or the caller\'s scope'
     assert.match(text(r as never), /\[not found\]/, id);
     assert.equal(await resolveLocalId(id) === null || id.includes('HR/'), true, id);
   }
-  // A member limited to docs/guides sees guides, not the file one level up.
+  // A member limited to docs/guides sees guides, not the file one level up, and not another folder through a link.
   assert.match(text((await read(scoped, { documentId: 'local:docs/guides/leave.md' })) as never), /사흘 전에/);
+  assert.match(text((await read(scoped, { documentId: 'local:docs/guides/team/salaries.md' })) as never), /\[not found\]/);
   assert.equal(((await read(scoped, { documentId: 'local:docs/notes.txt' })) as { isError?: boolean }).isError, true);
   assert.match(await search(scoped, { query: 'quarterly budget' }), /No results/);
   const batch = text((await read(admin, { documentIds: ['local:docs/notes.txt', 'local:docs/missing.md'] })) as never).split('\n\n---\n\n');
@@ -148,6 +152,33 @@ test('scan follows edits and deletions', async () => {
   assert.match(await search(admin, { query: 'offsite Busan' }), /notes\.txt/);
   assert.match(await search(admin, { query: 'quarterly budget' }), /No document contains these words/);
   assert.match(await search(admin, { query: '휴가' }), /No document contains these words/);
+});
+
+test('a subfolder that cannot be read: the rest of the folder is indexed, and what was indexed under it is kept', { skip: process.getuid?.() === 0 ? 'every folder is readable to root' : false }, async () => {
+  // Indexed while it could be read; then its permission changed (or it belongs to another account now).
+  mkdirSync(join(docs, 'private'));
+  writeFileSync(join(docs, 'private', 'plan.md'), '# Plan\n\nThe roadmap names the lighthouse project.\n');
+  mkdirSync(join(docs, 'listed'));
+  writeFileSync(join(docs, 'listed', 'minutes.md'), '# Minutes\n\nThe board approved the harbour bridge.\n');
+  assert.equal((await scanFolders())!.indexed, 2);
+  writeFileSync(join(docs, 'alpha.md'), '# Alpha\n\nThe alpha document says the budget review is in March.\n');
+  chmodSync(join(docs, 'private'), 0o000);
+  chmodSync(join(docs, 'listed'), 0o444); // its names can be listed, its files cannot be opened
+  try {
+    const logs: string[] = [];
+    const r = (await scanFolders((...a) => void logs.push(a.join(' '))))!;
+    assert.deepEqual([r.indexed, r.removed, r.unreadable], [1, 0, [join(docs, 'private/')]]);
+    assert.match(logs.join('\n'), /could not read listed\/minutes\.md \(EACCES\), private\/ \(EACCES\); skipped, their documents are kept/);
+    assert.match(await search(admin, { query: 'alpha budget review March' }), /alpha\.md/);
+    assert.match(await search(admin, { query: 'lighthouse roadmap' }), /plan\.md/, 'kept while it cannot be read');
+    assert.match(await search(admin, { query: 'harbour bridge' }), /minutes\.md/, 'kept while it cannot be read');
+  } finally {
+    chmodSync(join(docs, 'private'), 0o755);
+    chmodSync(join(docs, 'listed'), 0o755);
+  }
+  // Readable again and then deleted: removed like any other document.
+  for (const p of ['private', 'listed', 'alpha.md']) rmSync(join(docs, p), { recursive: true });
+  assert.equal((await scanFolders())!.removed, 3);
 });
 
 test('Drive code that walks the index leaves local documents alone, and a folder indexed first does not make Drive look done', async () => {
